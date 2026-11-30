@@ -56,7 +56,7 @@ defmodule Garrulus.MixProject do
       {:plug_cowboy, "~> 2.8"},
       {:httpoison, "~> 2.3"},
       {:timex, "~> 4.0.0"},
-      {:bcrypt_elixir, "~> 3.3"},
+      {:bcrypt_elixir, "~> 4.0"},
       {:fast_rss, "~> 0.5.0"},
       {:prom_ex, "~> 1.12.0"},
       {:mix_test_watch, "~> 1.4", only: [:dev, :test], runtime: false}
