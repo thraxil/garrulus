@@ -68,7 +68,7 @@ defmodule Garrulus.Reader.WorkerTest do
       |> Map.merge(Keyword.get(opts, :feed, %{}))
       |> feed_fixture()
 
-    capture_io(fn -> Worker.fetch_and_process({:ok, feed, %{}}) end)
+    capture_io(fn -> Worker.run(feed, 0) end)
     [log] = Reader.list_fetchlogs()
     {Reader.get_feed!(feed.id), log}
   end
@@ -81,6 +81,31 @@ defmodule Garrulus.Reader.WorkerTest do
       [k, v] = String.split(line, ": ", parts: 2)
       {String.downcase(k), v}
     end)
+  end
+
+  defp minutes_ago(minutes) do
+    NaiveDateTime.utc_now(:second) |> NaiveDateTime.add(-minutes, :minute)
+  end
+
+  test "skips a feed fetched less than 30 minutes ago" do
+    last_fetched = minutes_ago(29)
+    {feed, log} = fetch("200 OK", @rss, feed: %{last_fetched: last_fetched})
+
+    refute_received {:request, _}
+    assert %{status: :skipped, new_entries: 0} = log
+
+    # due again once the 30 minutes are up, but otherwise unchanged
+    assert feed.next_fetch == NaiveDateTime.add(last_fetched, 30, :minute)
+    assert feed.last_fetched == last_fetched
+    assert feed.last_failed == ~N[2023-02-20 12:03:00]
+    assert feed.backoff == 2
+  end
+
+  test "fetches a feed last fetched more than 30 minutes ago" do
+    {_feed, log} = fetch("200 OK", @rss, feed: %{last_fetched: minutes_ago(31)})
+
+    assert_received {:request, _}
+    assert log.status == :ok
   end
 
   test "sends the stored validators back unchanged" do
