@@ -2,6 +2,7 @@ defmodule Garrulus.Reader.WorkerTest do
   use Garrulus.DataCase
 
   import ExUnit.CaptureIO
+  import ExUnit.CaptureLog
   import Garrulus.ReaderFixtures
 
   alias Garrulus.Reader
@@ -170,6 +171,66 @@ defmodule Garrulus.Reader.WorkerTest do
     assert feed.last_modified == @old_modified
     assert feed.backoff == 3
     assert %{status: :failed, response_status_code: 200} = log
+  end
+
+  test "entries that can't be saved trigger a backoff but don't block the others" do
+    # two existing entries with the same guid make the lookup raise
+    other = feed_fixture()
+    for _ <- 1..2, do: entry_fixture(%{feed_id: other.id, guid: "duplicate"})
+
+    rss = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>Test Feed</title>
+        <link>http://example.com/</link>
+        <description>a feed</description>
+        <item><title>Good 1</title><link>http://example.com/1</link></item>
+        <item><title>No link</title></item>
+        <item><title>Dup</title><link>http://example.com/2</link><guid>duplicate</guid></item>
+        <item><title>Good 2</title><link>http://example.com/3</link></item>
+      </channel>
+    </rss>
+    """
+
+    {{feed, log}, logged} = with_log(fn -> fetch("200 OK", rss) end)
+
+    assert ["Good 1", "Good 2"] =
+             feed |> Reader.list_feed_entries() |> Enum.map(& &1.title) |> Enum.sort()
+
+    assert %{status: :failed, response_status_code: 200, new_entries: 2} = log
+    assert feed.backoff == 3
+    assert NaiveDateTime.after?(feed.next_fetch, NaiveDateTime.utc_now())
+    # otherwise the retry would get a 304
+    assert feed.etag == "\"old etag\""
+    assert feed.last_modified == @old_modified
+    assert logged =~ "error saving entry for feed #{feed.id}"
+  end
+
+  test "parses atom feeds" do
+    atom = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>Test Feed</title>
+      <id>http://example.com/</id>
+      <updated>2027-01-01T10:00:00Z</updated>
+      <entry>
+        <title>Atom Post</title>
+        <id>http://example.com/1</id>
+        <link href="http://example.com/1"/>
+        <updated>2027-01-01T10:00:00Z</updated>
+        <author><name>Someone</name></author>
+        <content>hello</content>
+      </entry>
+    </feed>
+    """
+
+    {feed, log} = fetch("200 OK", atom)
+
+    assert [%{title: "Atom Post", author: "Someone", published: ~N[2027-01-01 10:00:00]}] =
+             Reader.list_feed_entries(feed)
+
+    assert %{status: :ok, new_entries: 1} = log
   end
 
   test "304 is a success with no new entries" do
