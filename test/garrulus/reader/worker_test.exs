@@ -28,8 +28,8 @@ defmodule Garrulus.Reader.WorkerTest do
   @new_modified "Sat, 02 Jan 2027 11:00:00 GMT"
   @default_headers [{"ETag", "\"new etag\""}, {"Last-Modified", @new_modified}]
 
-  # serves a single canned response on a random local port
-  # and sends the request it received to the test process
+  # serves the same canned response to every request on a random local port
+  # and sends the requests it received to the test process
   defp serve(status_line, body, headers) do
     test_pid = self()
 
@@ -39,25 +39,28 @@ defmodule Garrulus.Reader.WorkerTest do
     {:ok, port} = :inet.port(listener)
 
     start_supervised!(
-      {Task,
-       fn ->
-         {:ok, socket} = :gen_tcp.accept(listener)
-         {:ok, request} = :gen_tcp.recv(socket, 0)
-         send(test_pid, {:request, request})
-
-         :gen_tcp.send(socket, [
-           "HTTP/1.1 #{status_line}\r\n",
-           Enum.map(headers, fn {k, v} -> "#{k}: #{v}\r\n" end),
-           "Content-Length: #{byte_size(body)}\r\n",
-           "Connection: close\r\n\r\n",
-           body
-         ])
-
-         :gen_tcp.close(socket)
-       end}
+      {Task, fn -> accept_loop(listener, test_pid, status_line, body, headers) end},
+      id: port
     )
 
     "http://127.0.0.1:#{port}/feed"
+  end
+
+  defp accept_loop(listener, test_pid, status_line, body, headers) do
+    {:ok, socket} = :gen_tcp.accept(listener)
+    {:ok, request} = :gen_tcp.recv(socket, 0)
+    send(test_pid, {:request, request})
+
+    :gen_tcp.send(socket, [
+      "HTTP/1.1 #{status_line}\r\n",
+      Enum.map(headers, fn {k, v} -> "#{k}: #{v}\r\n" end),
+      "Content-Length: #{byte_size(body)}\r\n",
+      "Connection: close\r\n\r\n",
+      body
+    ])
+
+    :gen_tcp.close(socket)
+    accept_loop(listener, test_pid, status_line, body, headers)
   end
 
   defp fetch(status_line, body, opts \\ []) do
@@ -177,7 +180,51 @@ defmodule Garrulus.Reader.WorkerTest do
     assert %{status: :ok, response_status_code: 304, new_entries: 0} = log
   end
 
+  for status_line <- [
+        "301 Moved Permanently",
+        "302 Found",
+        "307 Temporary Redirect",
+        "308 Permanent Redirect"
+      ] do
+    test "follows a #{status_line} redirect" do
+      target = serve("200 OK", @rss, @default_headers)
+      {feed, log} = fetch(unquote(status_line), "", headers: [{"Location", target}])
+
+      assert [%{title: "First Post"}] = Reader.list_entries()
+      assert %{status: :ok, response_status_code: 200, new_entries: 1} = log
+      assert feed.backoff == 0
+      # validators come from the final response
+      assert feed.etag == "\"new etag\""
+      # the feed keeps the url that it was added with
+      refute feed.url == target
+
+      # validators are sent to the final url too
+      assert request_headers()["if-none-match"] == "\"old etag\""
+      assert request_headers()["if-none-match"] == "\"old etag\""
+    end
+  end
+
+  test "a 304 after a redirect is a success" do
+    target = serve("304 Not Modified", "", [])
+    {feed, log} = fetch("301 Moved Permanently", "", headers: [{"Location", target}])
+
+    assert %{status: :ok, response_status_code: 304} = log
+    assert feed.etag == "\"old etag\""
+  end
+
+  test "follows a relative redirect, but gives up on a redirect loop" do
+    {feed, log} = fetch("302 Found", "", headers: [{"Location", "/elsewhere"}])
+
+    assert_received {:request, "GET /feed " <> _}
+    for _ <- 1..5, do: assert_received({:request, "GET /elsewhere " <> _})
+    refute_received {:request, _}
+
+    assert log.status == :failed
+    assert feed.backoff == 3
+  end
+
   for {code, status_line} <- [
+        # no Location header, so there's nowhere to go
         {301, "301 Moved Permanently"},
         {404, "404 Not Found"},
         {410, "410 Gone"},

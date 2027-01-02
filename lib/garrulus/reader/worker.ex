@@ -55,7 +55,7 @@ defmodule Garrulus.Reader.Worker do
     url = feed.url
     IO.puts("fetching #{url}")
     headers = [] |> add_etag(feed.etag) |> add_ims(feed.last_modified)
-    options = [recv_timeout: 10000]
+    options = [recv_timeout: 10000, follow_redirect: true, max_redirect: 5]
     now = DateTime.utc_now()
 
     case HTTPoison.get(url, headers, options) do
