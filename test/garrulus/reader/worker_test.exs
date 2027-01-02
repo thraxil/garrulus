@@ -120,6 +120,12 @@ defmodule Garrulus.Reader.WorkerTest do
     refute Map.has_key?(headers, "etag")
   end
 
+  test "identifies itself with a user agent" do
+    fetch("200 OK", @rss)
+
+    assert request_headers()["user-agent"] == "Garrulus (+https://github.com/thraxil/garrulus)"
+  end
+
   test "makes an unconditional request when there are no validators" do
     fetch("200 OK", @rss, feed: %{etag: nil, last_modified: nil})
     headers = request_headers()
