@@ -1,8 +1,13 @@
 defmodule Garrulus.Reader.Worker do
   alias Garrulus.Reader
 
+  # minutes
+  @min_interval 30
+  # milliseconds
+  @max_jitter 60 * 1000
+
   def fetch_feed(feed) do
-    Task.start(fn -> _fetch_feed(feed) end)
+    Task.start(fn -> run(feed) end)
   end
 
   # both values are sent back exactly as the server gave them to us
@@ -12,47 +17,39 @@ defmodule Garrulus.Reader.Worker do
   defp add_ims(headers, nil), do: headers
   defp add_ims(headers, modified), do: [{"If-Modified-Since", modified} | headers]
 
-  defp _fetch_feed(feed) do
-    IO.puts("fetching feed #{feed.title}")
-
-    feed
-    |> sanity_check
-    |> jitter
-    |> fetch_and_process
-  end
-
   @doc false
   # public so that it can be tested without the jitter
-  def fetch_and_process(result) do
-    result
-    |> fetch_url
-    |> parse_feed_data
-    |> schedule_next_fetch
-  end
+  def run(feed, max_jitter \\ @max_jitter) do
+    IO.puts("fetching feed #{feed.title}")
 
-  defp sanity_check(feed) do
-    # sanity check: don't refetch if last fetched less than 30 min ago
-    cutoff = DateTime.utc_now() |> DateTime.add(-1800, :second)
-
-    if feed.last_fetched |> DateTime.from_naive!("Etc/UTC") > cutoff do
-      {:error, feed, %{:status => :skipped}}
+    if recently_fetched?(feed) do
+      skip(feed)
     else
+      # jitter for up to a minute
+      :timer.sleep(:rand.uniform(max_jitter + 1) - 1)
+
       {:ok, feed, %{}}
+      |> fetch_url
+      |> parse_feed_data
+      |> schedule_next_fetch
     end
   end
 
-  defp jitter({:error, feed, log}), do: {:error, feed, log}
-
-  defp jitter({:ok, feed, log}) do
-    # jitter for up to a minute
-    one_minute = 60 * 1000
-    jitter = :rand.uniform(one_minute)
-    :timer.sleep(jitter)
-    # then just pass through
-    {:ok, feed, log}
+  # sanity check: don't refetch if last fetched less than 30 min ago
+  defp recently_fetched?(feed) do
+    cutoff = NaiveDateTime.utc_now() |> NaiveDateTime.add(-@min_interval, :minute)
+    NaiveDateTime.after?(feed.last_fetched, cutoff)
   end
 
-  def fetch_url({:error, feed, log}), do: {:error, feed, nil, log}
+  # A skip isn't a failure, so leave everything else about the feed alone.
+  # Just make it due again as soon as it's allowed to be fetched.
+  defp skip(feed) do
+    Reader.update_feed(feed, %{
+      next_fetch: NaiveDateTime.add(feed.last_fetched, @min_interval, :minute)
+    })
+
+    Reader.log_fetch(feed, :skipped, 200, "", 0)
+  end
 
   def fetch_url({:ok, feed, log}) do
     url = feed.url
