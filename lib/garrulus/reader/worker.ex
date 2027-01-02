@@ -5,32 +5,9 @@ defmodule Garrulus.Reader.Worker do
     Task.start(fn -> _fetch_feed(feed) end)
   end
 
-  defp start_quote(s) do
-    cond do
-      String.starts_with?(s, "\"") ->
-        s
-
-      true ->
-        "\"" <> s
-    end
-  end
-
-  defp end_quote(s) do
-    cond do
-      String.ends_with?(s, "\"") ->
-        s
-
-      true ->
-        s <> "\""
-    end
-  end
-
-  defp ensure_quoted(s) do
-    s |> String.trim() |> start_quote |> end_quote
-  end
-
+  # both values are sent back exactly as the server gave them to us
   defp add_etag(headers, nil), do: headers
-  defp add_etag(headers, etag), do: [{"ETag", ensure_quoted(etag)} | headers]
+  defp add_etag(headers, etag), do: [{"If-None-Match", etag} | headers]
 
   defp add_ims(headers, nil), do: headers
   defp add_ims(headers, modified), do: [{"If-Modified-Since", modified} | headers]
@@ -79,10 +56,8 @@ defmodule Garrulus.Reader.Worker do
 
   def fetch_url({:ok, feed, log}) do
     url = feed.url
-    etag = feed.etag
     IO.puts("fetching #{url}")
-    modified = feed.last_fetched |> DateTime.from_naive!("Etc/UTC") |> DateTime.to_iso8601()
-    headers = [] |> add_etag(etag) |> add_ims(modified)
+    headers = [] |> add_etag(feed.etag) |> add_ims(feed.last_modified)
     options = [recv_timeout: 10000]
     now = DateTime.utc_now()
 
@@ -103,12 +78,7 @@ defmodule Garrulus.Reader.Worker do
   end
 
   defp handle_response(feed, %{status_code: code} = r, log, now) when code in 200..299 do
-    {"ETag", etag} = List.keyfind(r.headers, "ETag", 0, {"ETag", feed.etag})
-
-    Garrulus.Reader.update_feed(feed, %{
-      last_fetched: now,
-      etag: etag
-    })
+    Garrulus.Reader.update_feed(feed, %{last_fetched: now})
 
     {:ok, feed, r, Map.merge(log, %{:status => :ok})}
   end
@@ -130,12 +100,16 @@ defmodule Garrulus.Reader.Worker do
   defp parse_feed_data({:ok, feed, r, log}) do
     case FastRSS.parse_rss(r.body) do
       {:ok, map_of_rss} ->
-        handle_rss(feed, map_of_rss, log)
+        result = handle_rss(feed, map_of_rss, log)
+        store_validators(feed, r)
+        result
 
       {:error, _reason} ->
         case FastRSS.parse_atom(r.body) do
           {:ok, map_of_atom} ->
-            handle_atom(feed, map_of_atom, log)
+            result = handle_atom(feed, map_of_atom, log)
+            store_validators(feed, r)
+            result
 
           {:error, reason} ->
             IO.puts("not Atom either")
@@ -143,6 +117,26 @@ defmodule Garrulus.Reader.Worker do
             {:error, feed, Map.merge(log, %{:status => :failed})}
         end
     end
+  end
+
+  # Only call this once the entries have been saved. Otherwise, the next fetch
+  # would get a 304 for content that we never managed to process.
+  #
+  # Values missing from the response are cleared, since the old ones
+  # no longer describe the current version of the feed.
+  defp store_validators(feed, r) do
+    Garrulus.Reader.update_feed(feed, %{
+      etag: get_validator(r.headers, "etag"),
+      last_modified: get_validator(r.headers, "last-modified")
+    })
+  end
+
+  # header names are case-insensitive
+  defp get_validator(headers, name) do
+    Enum.find_value(headers, fn {k, v} ->
+      # ignore anything that won't fit in the database column
+      if String.downcase(k) == name and byte_size(v) in 1..255, do: v
+    end)
   end
 
   defp parse_pub_date(nil), do: DateTime.utc_now()

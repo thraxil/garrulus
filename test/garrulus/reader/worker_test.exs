@@ -24,8 +24,15 @@ defmodule Garrulus.Reader.WorkerTest do
   </rss>
   """
 
+  @old_modified "Fri, 01 Jan 2027 10:00:00 GMT"
+  @new_modified "Sat, 02 Jan 2027 11:00:00 GMT"
+  @default_headers [{"ETag", "\"new etag\""}, {"Last-Modified", @new_modified}]
+
   # serves a single canned response on a random local port
-  defp serve(status_line, body) do
+  # and sends the request it received to the test process
+  defp serve(status_line, body, headers) do
+    test_pid = self()
+
     {:ok, listener} =
       :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
 
@@ -35,11 +42,12 @@ defmodule Garrulus.Reader.WorkerTest do
       {Task,
        fn ->
          {:ok, socket} = :gen_tcp.accept(listener)
-         {:ok, _request} = :gen_tcp.recv(socket, 0)
+         {:ok, request} = :gen_tcp.recv(socket, 0)
+         send(test_pid, {:request, request})
 
          :gen_tcp.send(socket, [
            "HTTP/1.1 #{status_line}\r\n",
-           "ETag: \"new etag\"\r\n",
+           Enum.map(headers, fn {k, v} -> "#{k}: #{v}\r\n" end),
            "Content-Length: #{byte_size(body)}\r\n",
            "Connection: close\r\n\r\n",
            body
@@ -52,18 +60,76 @@ defmodule Garrulus.Reader.WorkerTest do
     "http://127.0.0.1:#{port}/feed"
   end
 
-  defp fetch(status_line, body) do
-    feed = feed_fixture(%{url: serve(status_line, body), backoff: 2, etag: "old etag"})
+  defp fetch(status_line, body, opts \\ []) do
+    url = serve(status_line, body, Keyword.get(opts, :headers, @default_headers))
+
+    feed =
+      %{url: url, backoff: 2, etag: "\"old etag\"", last_modified: @old_modified}
+      |> Map.merge(Keyword.get(opts, :feed, %{}))
+      |> feed_fixture()
+
     capture_io(fn -> Worker.fetch_and_process({:ok, feed, %{}}) end)
     [log] = Reader.list_fetchlogs()
     {Reader.get_feed!(feed.id), log}
   end
 
-  test "200 parses the feed and stores the etag" do
+  defp request_headers() do
+    assert_received {:request, request}
+    [_request_line | lines] = String.split(request, "\r\n", trim: true)
+
+    Map.new(lines, fn line ->
+      [k, v] = String.split(line, ": ", parts: 2)
+      {String.downcase(k), v}
+    end)
+  end
+
+  test "sends the stored validators back unchanged" do
+    fetch("304 Not Modified", "", feed: %{etag: "W/\"weak\""})
+    headers = request_headers()
+
+    assert headers["if-none-match"] == "W/\"weak\""
+    assert headers["if-modified-since"] == @old_modified
+    refute Map.has_key?(headers, "etag")
+  end
+
+  test "makes an unconditional request when there are no validators" do
+    fetch("200 OK", @rss, feed: %{etag: nil, last_modified: nil})
+    headers = request_headers()
+
+    refute Map.has_key?(headers, "if-none-match")
+    refute Map.has_key?(headers, "if-modified-since")
+  end
+
+  test "response header names are case-insensitive" do
+    {feed, _log} =
+      fetch("200 OK", @rss, headers: [{"etag", "\"abc\""}, {"LAST-MODIFIED", @new_modified}])
+
+    assert feed.etag == "\"abc\""
+    assert feed.last_modified == @new_modified
+  end
+
+  test "validators missing from the response are cleared" do
+    {feed, log} = fetch("200 OK", @rss, headers: [])
+
+    assert feed.etag == nil
+    assert feed.last_modified == nil
+    assert feed.backoff == 0
+    assert log.status == :ok
+  end
+
+  test "an etag too long to store is ignored" do
+    {feed, log} = fetch("200 OK", @rss, headers: [{"ETag", String.duplicate("a", 256)}])
+
+    assert feed.etag == nil
+    assert log.status == :ok
+  end
+
+  test "200 parses the feed and stores the validators" do
     {feed, log} = fetch("200 OK", @rss)
 
     assert [%{title: "First Post"}] = Reader.list_entries()
     assert feed.etag == "\"new etag\""
+    assert feed.last_modified == @new_modified
     assert feed.backoff == 0
     assert %{status: :ok, response_status_code: 200, new_entries: 1} = log
   end
@@ -71,6 +137,9 @@ defmodule Garrulus.Reader.WorkerTest do
   test "200 with an unparseable body is a failure" do
     {feed, log} = fetch("200 OK", "not a feed")
 
+    # storing the new validators would turn the next fetch into a 304
+    assert feed.etag == "\"old etag\""
+    assert feed.last_modified == @old_modified
     assert feed.backoff == 3
     assert %{status: :failed, response_status_code: 200} = log
   end
@@ -78,7 +147,7 @@ defmodule Garrulus.Reader.WorkerTest do
   test "304 is a success with no new entries" do
     {feed, log} = fetch("304 Not Modified", "")
 
-    assert feed.etag == "old etag"
+    assert feed.etag == "\"old etag\""
     assert feed.backoff == 0
     assert %{status: :ok, response_status_code: 304, new_entries: 0} = log
   end
@@ -94,7 +163,7 @@ defmodule Garrulus.Reader.WorkerTest do
       {feed, log} = fetch(unquote(status_line), @rss)
 
       assert Reader.list_entries() == []
-      assert feed.etag == "old etag"
+      assert feed.etag == "\"old etag\""
       assert feed.backoff == 3
       assert %{status: :failed, response_status_code: unquote(code), new_entries: 0} = log
 

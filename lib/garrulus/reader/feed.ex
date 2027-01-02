@@ -8,6 +8,7 @@ defmodule Garrulus.Reader.Feed do
     field :guid, :string
     field :last_failed, :naive_datetime
     field :last_fetched, :naive_datetime
+    field :last_modified, :string
     field :next_fetch, :naive_datetime
     field :title, :string
     field :url, :string
@@ -30,7 +31,8 @@ defmodule Garrulus.Reader.Feed do
       :last_failed,
       :next_fetch,
       :backoff,
-      :etag
+      :etag,
+      :last_modified
     ])
     |> validate_required([
       :url,
@@ -39,8 +41,7 @@ defmodule Garrulus.Reader.Feed do
       :last_fetched,
       :last_failed,
       :next_fetch,
-      :backoff,
-      :etag
+      :backoff
     ])
   end
 end
