@@ -218,8 +218,15 @@ defmodule Garrulus.Reader do
   def create_entry_if_not_exists(attrs \\ %{}) do
     case Repo.get_by(Entry, guid: attrs[:guid]) do
       nil ->
-        {:ok, entry} = create_entry(attrs)
-        fanout(entry)
+        # if the fanout fails, don't keep the entry. otherwise, it would look
+        # like it was already handled and subscribers would never see it
+        {:ok, entry} =
+          Repo.transaction(fn ->
+            {:ok, entry} = create_entry(attrs)
+            fanout(entry)
+            entry
+          end)
+
         {:ok, entry, 1}
 
       entry ->

@@ -1,4 +1,6 @@
 defmodule Garrulus.Reader.Worker do
+  require Logger
+
   alias Garrulus.Reader
 
   # minutes
@@ -97,16 +99,16 @@ defmodule Garrulus.Reader.Worker do
   defp parse_feed_data({:ok, feed, r, log}) do
     case FastRSS.parse_rss(r.body) do
       {:ok, map_of_rss} ->
-        result = handle_rss(feed, map_of_rss, log)
-        store_validators(feed, r)
-        result
+        # TODO: update feed attributes if those have changed
+        map_of_rss["items"] |> save_entries(&rss_attrs/1, feed, log) |> store_validators(r)
 
       {:error, _reason} ->
         case FastRSS.parse_atom(r.body) do
           {:ok, map_of_atom} ->
-            result = handle_atom(feed, map_of_atom, log)
-            store_validators(feed, r)
-            result
+            # TODO: update feed attributes if those have changed
+            map_of_atom["entries"]
+            |> save_entries(&atom_attrs/1, feed, log)
+            |> store_validators(r)
 
           {:error, reason} ->
             IO.puts("not Atom either")
@@ -116,16 +118,47 @@ defmodule Garrulus.Reader.Worker do
     end
   end
 
-  # Only call this once the entries have been saved. Otherwise, the next fetch
+  # Saves as many of the entries as possible. If any of them can't be saved, the
+  # fetch counts as a failure so that we back off instead of hammering the site.
+  defp save_entries(entries, to_attrs, feed, log) do
+    results = Enum.map(entries, fn entry -> save_entry(entry, to_attrs, feed) end)
+    log = Map.merge(log, %{new_entries: Enum.sum(for {:ok, cnt} <- results, do: cnt)})
+
+    if :error in results do
+      {:error, feed, Map.merge(log, %{:status => :failed})}
+    else
+      {:ok, feed, log}
+    end
+  end
+
+  defp save_entry(entry, to_attrs, feed) do
+    attrs = entry |> to_attrs.() |> Map.put(:feed_id, feed.id)
+    {:ok, _, cnt} = Reader.create_entry_if_not_exists(attrs)
+    {:ok, cnt}
+  rescue
+    e ->
+      Logger.error(
+        "error saving entry for feed #{feed.id} (#{feed.url}): " <>
+          Exception.format(:error, e, __STACKTRACE__)
+      )
+
+      :error
+  end
+
+  # Only do this if all the entries were saved. Otherwise, the next fetch
   # would get a 304 for content that we never managed to process.
   #
   # Values missing from the response are cleared, since the old ones
   # no longer describe the current version of the feed.
-  defp store_validators(feed, r) do
+  defp store_validators({:error, feed, log}, _r), do: {:error, feed, log}
+
+  defp store_validators({:ok, feed, log}, r) do
     Garrulus.Reader.update_feed(feed, %{
       etag: get_validator(r.headers, "etag"),
       last_modified: get_validator(r.headers, "last-modified")
     })
+
+    {:ok, feed, log}
   end
 
   # header names are case-insensitive
@@ -158,64 +191,28 @@ defmodule Garrulus.Reader.Worker do
 
   defp extract_guid(guid), do: guid
 
-  defp handle_rss(feed, map_of_rss, log) do
-    # TODO: update feed attributes if those have changed
-    created =
-      Enum.sum(
-        Enum.map(map_of_rss["items"], fn entry ->
-          title = String.slice(entry["title"] || "no title", 0..254)
-          link = String.slice(entry["link"], 0..254)
-          guid = String.slice(extract_guid(entry["guid"]) || link, 0..254)
-          author = String.slice(entry["author"] || "no author", 0..254)
-          published = parse_pub_date(entry["pub_date"])
-          description = entry["description"] || ""
+  defp rss_attrs(entry) do
+    link = String.slice(entry["link"], 0..254)
 
-          attrs = %{
-            feed_id: feed.id,
-            title: title,
-            link: link,
-            published: published,
-            guid: guid,
-            author: author,
-            description: description
-          }
-
-          {:ok, _, cnt} = Reader.create_entry_if_not_exists(attrs)
-          cnt
-        end)
-      )
-
-    {:ok, feed, Map.merge(log, %{new_entries: created})}
+    %{
+      title: String.slice(entry["title"] || "no title", 0..254),
+      link: link,
+      published: parse_pub_date(entry["pub_date"]),
+      guid: String.slice(extract_guid(entry["guid"]) || link, 0..254),
+      author: String.slice(entry["author"] || "no author", 0..254),
+      description: entry["description"] || ""
+    }
   end
 
-  defp handle_atom(feed, map_of_atom, log) do
-    # TODO: update feed attributes if those have changed
-    created =
-      Enum.sum(
-        Enum.map(map_of_atom["entries"], fn entry ->
-          title = String.slice(entry["title"]["value"], 0..254) || "no title"
-          guid = String.slice(entry["id"], 0..254)
-          link = String.slice(Enum.at(entry["links"], 0)["href"], 0..254)
-          author = String.slice(Enum.at(entry["authors"], 0)["name"] || "no author", 0..254)
-          published = entry["updated"]
-          description = entry["content"]["value"] || ""
-
-          attrs = %{
-            feed_id: feed.id,
-            title: title,
-            link: link,
-            published: published,
-            guid: guid,
-            author: author,
-            description: description
-          }
-
-          {:ok, _, cnt} = Reader.create_entry_if_not_exists(attrs)
-          cnt
-        end)
-      )
-
-    {:ok, feed, Map.merge(log, %{new_entries: created})}
+  defp atom_attrs(entry) do
+    %{
+      title: String.slice(entry["title"]["value"], 0..254) || "no title",
+      link: String.slice(Enum.at(entry["links"], 0)["href"], 0..254),
+      published: entry["updated"],
+      guid: String.slice(entry["id"], 0..254),
+      author: String.slice(Enum.at(entry["authors"], 0)["name"] || "no author", 0..254),
+      description: entry["content"]["value"] || ""
+    }
   end
 
   defp schedule_next_fetch({:error, feed, log}) do
