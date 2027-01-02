@@ -41,6 +41,13 @@ defmodule Garrulus.Reader.Worker do
     feed
     |> sanity_check
     |> jitter
+    |> fetch_and_process
+  end
+
+  @doc false
+  # public so that it can be tested without the jitter
+  def fetch_and_process(result) do
+    result
     |> fetch_url
     |> parse_feed_data
     |> schedule_next_fetch
@@ -81,19 +88,13 @@ defmodule Garrulus.Reader.Worker do
 
     case HTTPoison.get(url, headers, options) do
       {:ok, r} ->
-        {"ETag", etag} = List.keyfind(r.headers, "ETag", 0, {"ETag", feed.etag})
+        log =
+          Map.merge(log, %{
+            :response_status_code => r.status_code,
+            :response_body => r.body
+          })
 
-        Garrulus.Reader.update_feed(feed, %{
-          last_fetched: now,
-          etag: etag
-        })
-
-        {:ok, feed, r,
-         Map.merge(log, %{
-           :status => :ok,
-           :response_status_code => r.status_code,
-           :response_body => r.body
-         })}
+        handle_response(feed, r, log, now)
 
       _ ->
         IO.puts("error fetching #{url}")
@@ -101,7 +102,30 @@ defmodule Garrulus.Reader.Worker do
     end
   end
 
+  defp handle_response(feed, %{status_code: code} = r, log, now) when code in 200..299 do
+    {"ETag", etag} = List.keyfind(r.headers, "ETag", 0, {"ETag", feed.etag})
+
+    Garrulus.Reader.update_feed(feed, %{
+      last_fetched: now,
+      etag: etag
+    })
+
+    {:ok, feed, r, Map.merge(log, %{:status => :ok})}
+  end
+
+  # feed hasn't changed. successful, but there's no body to parse
+  defp handle_response(feed, %{status_code: 304} = r, log, _now) do
+    {:not_modified, feed, r, Map.merge(log, %{:status => :ok})}
+  end
+
+  # anything else isn't a feed, so don't try to parse it
+  defp handle_response(feed, %{status_code: code} = r, log, _now) do
+    IO.puts("got status #{code} fetching #{feed.url}")
+    {:error, feed, r, Map.merge(log, %{:status => :failed})}
+  end
+
   defp parse_feed_data({:error, feed, _r, log}), do: {:error, feed, log}
+  defp parse_feed_data({:not_modified, feed, _r, log}), do: {:ok, feed, log}
 
   defp parse_feed_data({:ok, feed, r, log}) do
     case FastRSS.parse_rss(r.body) do
