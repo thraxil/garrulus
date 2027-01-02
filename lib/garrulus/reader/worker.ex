@@ -3,6 +3,7 @@ defmodule Garrulus.Reader.Worker do
 
   alias Garrulus.Reader
 
+  @user_agent "Garrulus (+https://github.com/thraxil/garrulus)"
   # minutes
   @min_interval 30
   # milliseconds
@@ -56,7 +57,7 @@ defmodule Garrulus.Reader.Worker do
   def fetch_url({:ok, feed, log}) do
     url = feed.url
     IO.puts("fetching #{url}")
-    headers = [] |> add_etag(feed.etag) |> add_ims(feed.last_modified)
+    headers = [{"User-Agent", @user_agent}] |> add_etag(feed.etag) |> add_ims(feed.last_modified)
     options = [recv_timeout: 10000, follow_redirect: true, max_redirect: 5]
     now = DateTime.utc_now()
 
