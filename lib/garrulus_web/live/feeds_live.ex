@@ -22,7 +22,6 @@ defmodule GarrulusWeb.FeedsLive do
     feed_params = Map.put(feed_params, "last_failed", DateTime.utc_now())
     feed_params = Map.put(feed_params, "backoff", 0)
     feed_params = Map.put(feed_params, "next_fetch", DateTime.utc_now())
-    feed_params = Map.put(feed_params, "etag", "dummy")
     feed_params = Map.put(feed_params, "guid", String.trim(feed_params["url"]))
     feed_params = Map.put(feed_params, "url", String.trim(feed_params["url"]))
 
